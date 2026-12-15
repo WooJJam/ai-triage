@@ -27,5 +27,13 @@ services:
       timeout: 3s
       retries: 15
 
+  ngrok:
+    image: ngrok/ngrok:3
+    command: http api:8000 ${NGROK_DOMAIN:+--url=https://${NGROK_DOMAIN:-}}
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+    depends_on:
+      - api
+
 volumes:
   pgdata:
