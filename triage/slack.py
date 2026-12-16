@@ -26,7 +26,7 @@ class AlertSummary:
     environment: str | None = None
     trigger_kind: str | None = None  # new, regression
     exception_type: str | None = None
-    first_frame: str | None = None  # 파일:줄
+    error_location: str | None = None  # 오류가 난 앱 코드 위치(in_app 프레임 중 마지막), 파일:줄
     issue_url: str | None = None
     event_id: str | None = None
 
@@ -70,7 +70,7 @@ def build_summary(raw: bytes, rules: Mapping[str, str]) -> AlertSummary:
     exception = _get(event, "exception", "values", -1)
     exception_type = _str(_get(exception, "type"))
 
-    first_frame = None
+    error_location = None
     frames = _get(exception, "stacktrace", "frames")
     if isinstance(frames, list):
         in_app = [f for f in frames if isinstance(f, dict) and f.get("in_app") is True]
@@ -79,7 +79,7 @@ def build_summary(raw: bytes, rules: Mapping[str, str]) -> AlertSummary:
             name = _str(last.get("filename")) or _str(last.get("module"))
             line = _str(last.get("lineno"))
             if name:
-                first_frame = f"{name}:{line}" if line else name
+                error_location = f"{name}:{line}" if line else name
 
     issue_url = _str(event.get("web_url"))
     if issue_url:
@@ -90,21 +90,28 @@ def build_summary(raw: bytes, rules: Mapping[str, str]) -> AlertSummary:
         environment=_str(event.get("environment")),
         trigger_kind=trigger_kind,
         exception_type=exception_type,
-        first_frame=first_frame,
+        error_location=error_location,
         issue_url=issue_url,
         event_id=_str(event.get("event_id")),
     )
+
+
+def _esc(value: str | None) -> str:
+    """Slack mrkdwn 제어 문자 이스케이프. 앱이 보낸 값에 <!channel> 같은 호출이 섞여도 글자로만 보이게 한다."""
+    if not value:
+        return "-"
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def format_alert(summary: AlertSummary) -> str:
     kind = _KIND_LABEL.get(summary.trigger_kind or "", "알 수 없음")
     lines = [
         f":rotating_light: 장애 알림 ({kind})",
-        f"프로젝트: {summary.project or '-'}",
-        f"환경: {summary.environment or '-'}",
-        f"예외: {summary.exception_type or '-'}",
-        f"앱 코드 첫 프레임: {summary.first_frame or '-'}",
-        f"Sentry: {summary.issue_url or '-'}",
+        f"프로젝트: {_esc(summary.project)}",
+        f"환경: {_esc(summary.environment)}",
+        f"예외: {_esc(summary.exception_type)}",
+        f"오류 위치(앱 코드): {_esc(summary.error_location)}",
+        f"Sentry: {_esc(summary.issue_url)}",
     ]
     return "\n".join(lines)
 
@@ -113,8 +120,8 @@ def format_store_failure(summary: AlertSummary) -> str:
     return "\n".join(
         [
             ":warning: 앞의 장애 알림은 원본 저장에 실패했습니다. 자동 분석이 시작되지 않습니다",
-            f"이벤트: {summary.event_id or '-'}",
-            f"Sentry: {summary.issue_url or '-'}",
+            f"이벤트: {_esc(summary.event_id)}",
+            f"Sentry: {_esc(summary.issue_url)}",
         ]
     )
 

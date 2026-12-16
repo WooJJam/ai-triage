@@ -32,7 +32,7 @@ def test_summary(name, kind):
     assert s.environment == "local-verification"
     assert s.trigger_kind == kind
     assert s.exception_type == "UnsupportedOperationException"
-    assert s.first_frame == "SentryWebhookVerificationController.java:17"
+    assert s.error_location == "SentryWebhookVerificationController.java:17"
     assert s.issue_url == ISSUE_URL
 
 
@@ -116,3 +116,11 @@ async def test_no_url_skips():
         assert await send_alert(s, "", client=c) is False
         assert await send_store_failure(s, "", client=c) is False
     assert not called
+
+
+def test_mrkdwn_escaped():
+    body = json.loads(load_sample("new")["raw"])
+    body["data"]["event"]["exception"]["values"][-1]["type"] = "<!channel> A&B"
+    text = format_alert(build_summary(json.dumps(body).encode(), RULES))
+    assert "<!channel>" not in text
+    assert "&lt;!channel&gt; A&amp;B" in text
