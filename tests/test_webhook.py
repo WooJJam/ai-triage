@@ -8,22 +8,28 @@ import asyncpg
 import httpx
 import pytest
 
-from tests.conftest import SAMPLE_NAMES, load_sample
+from tests.conftest import ROOT, SAMPLE_NAMES, load_sample
 from triage.config import Settings
 from triage.main import create_app
 from triage.sentry.signature import SIGNATURE_HEADER, compute
 
-DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://triage:triage@localhost:15432/triage")
+BASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://triage:triage@localhost:15432/triage")
+# 실데이터(public.raw_alert)를 건드리지 않도록 테스트 전용 스키마를 쓴다.
+# asyncpg는 DSN의 알 수 없는 쿼리 파라미터를 서버 설정으로 넘긴다
+TEST_SCHEMA = "triage_test"
+DATABASE_URL = f"{BASE_URL}?search_path={TEST_SCHEMA}"
 ALLOWED_PROJECT = "4512530460049408"
 
 
 @pytest.fixture
 async def conn():
     try:
-        c = await asyncpg.connect(DATABASE_URL, timeout=2)
+        c = await asyncpg.connect(BASE_URL, timeout=2)
     except (OSError, asyncpg.PostgresError) as e:
         pytest.skip(f"postgres 연결 불가: {type(e).__name__}")
-    await c.execute("TRUNCATE raw_alert")
+    await c.execute(f"DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE; CREATE SCHEMA {TEST_SCHEMA}")
+    await c.execute(f"SET search_path TO {TEST_SCHEMA}")
+    await c.execute((ROOT / "db" / "init" / "001_raw_alert.sql").read_text())
     yield c
     await c.close()
 
