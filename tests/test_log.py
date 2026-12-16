@@ -91,3 +91,10 @@ def test_stdlib_and_uvicorn_logs_are_json(stream):
     assert "POST /webhooks/sentry" in access["event"]
     assert other["level"] == "error"
     assert other["secret"] == log.REDACTED
+
+
+def test_token_cost_fields_not_redacted(stream):
+    log.get_logger().info("cost", token_count=10, tokens_used=20, auth_token="t0k", NGROK_AUTHTOKEN="t1k")
+    (rec,) = _lines(stream)
+    assert rec["token_count"] == 10 and rec["tokens_used"] == 20
+    assert rec["auth_token"] == log.REDACTED and rec["NGROK_AUTHTOKEN"] == log.REDACTED

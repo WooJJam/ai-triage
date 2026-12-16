@@ -33,10 +33,13 @@ _FORBIDDEN_KEYS = frozenset(
         "raw_headers",
         "authorization",
         "cookie",
+        "token",
     }
 )
 # 키 이름에 들어 있으면 가린다
-_FORBIDDEN_PARTS = ("signature", "secret", "token", "password")
+_FORBIDDEN_PARTS = ("signature", "secret", "password")
+# token은 비용 필드(token_count, tokens_used)와 겹치므로 끝나는 모양으로만 가린다
+_FORBIDDEN_SUFFIXES = ("_token", "authtoken")
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
@@ -45,7 +48,11 @@ def _is_forbidden(key: Any) -> bool:
     if not isinstance(key, str):
         return False
     norm = key.lower().replace("-", "_")
-    return norm in _FORBIDDEN_KEYS or any(p in norm for p in _FORBIDDEN_PARTS)
+    return (
+        norm in _FORBIDDEN_KEYS
+        or any(p in norm for p in _FORBIDDEN_PARTS)
+        or norm.endswith(_FORBIDDEN_SUFFIXES)
+    )
 
 
 def _scrub(value: Any) -> Any:

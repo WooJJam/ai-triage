@@ -16,6 +16,7 @@ class Settings:
     # 알림 규칙 이름 → trigger_kind
     sentry_rules: dict[str, str] = field(default_factory=dict)
     database_url: str = ""
+    slack_webhook_url: str = ""
 
 
 def load_settings() -> Settings:
@@ -28,4 +29,5 @@ def load_settings() -> Settings:
             env.get("SENTRY_RULE_REGRESSION", "ai-triage-regression"): "regression",
         },
         database_url=env.get("DATABASE_URL", ""),
+        slack_webhook_url=env.get("SLACK_WEBHOOK_URL", ""),
     )
