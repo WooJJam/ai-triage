@@ -23,6 +23,15 @@ RETURNING id
 """
 
 
+# 이전에 받은 알림인지 확인한다. 식별 정보가 NULL이면 고유 제약처럼 중복으로 보지 않는다
+RAW_ALERT_EXISTS = """
+SELECT EXISTS (
+    SELECT 1 FROM raw_alert
+    WHERE source = $1 AND source_project = $2 AND event_id = $3 AND trigger_kind = $4
+)
+"""
+
+
 class DatabaseUnavailable(Exception):
     """연결 실패, 제한 시간 초과, 쿼리 오류."""
 
@@ -48,6 +57,25 @@ class Database:
         if self._pool is not None:
             await self._pool.close()
             self._pool = None
+
+    async def alert_exists(self, parsed: Parsed) -> bool:
+        """같은 (source, source_project, event_id, trigger_kind)가 이미 저장돼 있으면 True."""
+        if self._pool is None:
+            raise DatabaseUnavailable("pool_not_open")
+        try:
+            return await asyncio.wait_for(self._exists(parsed), TOTAL_TIMEOUT)
+        except (OSError, asyncio.TimeoutError, asyncpg.PostgresError, asyncpg.InterfaceError) as e:
+            raise DatabaseUnavailable(type(e).__name__) from e
+
+    async def _exists(self, parsed: Parsed) -> bool:
+        async with self._pool.acquire(timeout=CONNECT_TIMEOUT) as conn:
+            return await conn.fetchval(
+                RAW_ALERT_EXISTS,
+                SOURCE,
+                parsed.source_project,
+                parsed.event_id,
+                parsed.trigger_kind,
+            )
 
     async def insert_raw_alert(self, raw_body: bytes, parsed: Parsed) -> bool:
         """raw_alert에 저장한다. 새로 저장했으면 True, 중복이면 False."""

@@ -195,6 +195,15 @@ async def test_stored_sends_slack_alert(conn, slack_settings, slack):
     assert "장애 알림 (신규)" in slack.texts[0]
 
 
+async def test_resent_alert_skips_slack(conn, slack_settings, slack):
+    s = load_sample("new")
+    responses = await _post(slack_settings, s["raw"], s["headers"], times=2)
+    assert [r.status_code for r in responses] == [200, 200]
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    # 재전송은 이전에 받은 알림이라 Slack을 다시 보내지 않는다
+    assert len(slack.texts) == 1
+
+
 async def test_db_down_503_sends_store_failure(slack_settings, slack):
     s = load_sample("new")
     down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
