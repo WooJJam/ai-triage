@@ -42,6 +42,8 @@ _FORBIDDEN_PARTS = ("signature", "secret", "password")
 _FORBIDDEN_SUFFIXES = ("_token", "authtoken")
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# httpx는 INFO에서 요청 URL 전체를 남긴다. Slack 웹훅 URL은 그 자체가 비밀값이라 WARNING 아래는 끈다
+_QUIET_LOGGERS = ("httpx", "httpcore")
 
 
 def _is_forbidden(key: Any) -> bool:
@@ -119,6 +121,9 @@ def configure_logging(level: int | str = logging.INFO, stream: Any = None) -> No
         lg = logging.getLogger(name)
         lg.handlers = []
         lg.propagate = True
+
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:

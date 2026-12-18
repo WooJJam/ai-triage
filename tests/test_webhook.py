@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import socket
@@ -9,8 +10,17 @@ import httpx
 import pytest
 
 from tests.conftest import ROOT, SAMPLE_NAMES, load_sample
+from triage import slack as slack_module
 from triage.config import Settings
+from triage.log import (
+    SIGNATURE_FAILED,
+    SLACK_FAILED,
+    STORE_FAILED,
+    WEBHOOK_IGNORED,
+    WEBHOOK_RECEIVED,
+)
 from triage.main import create_app
+from triage.sentry import webhook as webhook_module
 from triage.sentry.signature import SIGNATURE_HEADER, compute
 
 BASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://triage:triage@localhost:15432/triage")
@@ -134,3 +144,140 @@ async def test_signature_checked_with_raw_body(conn, settings):
     (res,) = await _post(settings, pretty, headers)
     assert res.status_code == 200
     assert bytes(await conn.fetchval("SELECT raw_body FROM raw_alert")) == pretty
+
+
+SLACK_URL = "https://hooks.slack.test/services/T/B/X"
+
+
+class SlackRecorder:
+    """Slack 웹훅 대신 받는 MockTransport. 외부로 나가지 않는다."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+        self.status = 200
+        self.release: asyncio.Event | None = None  # 설정하면 풀릴 때까지 응답을 미룬다
+
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        self.texts.append(json.loads(request.content)["text"])
+        if self.release is not None:
+            await self.release.wait()
+        return httpx.Response(self.status)
+
+
+@pytest.fixture
+async def slack(monkeypatch):
+    """엔드포인트의 Slack 전송이 실제 triage.slack 코드를 타되 MockTransport로 가게 한다."""
+    recorder = SlackRecorder()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder.handler)) as client:
+
+        async def alert(summary, url):
+            return await slack_module.send_alert(summary, url, client=client)
+
+        async def store_failure(summary, url):
+            return await slack_module.send_store_failure(summary, url, client=client)
+
+        monkeypatch.setattr(webhook_module, "send_alert", alert)
+        monkeypatch.setattr(webhook_module, "send_store_failure", store_failure)
+        yield recorder
+
+
+@pytest.fixture
+def slack_settings(settings) -> Settings:
+    return replace(settings, slack_webhook_url=SLACK_URL)
+
+
+async def test_stored_sends_slack_alert(conn, slack_settings, slack):
+    s = load_sample("new")
+    (res,) = await _post(slack_settings, s["raw"], s["headers"])
+    assert res.status_code == 200
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    assert len(slack.texts) == 1
+    assert "장애 알림 (신규)" in slack.texts[0]
+
+
+async def test_db_down_503_sends_store_failure(slack_settings, slack):
+    s = load_sample("new")
+    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
+    (res,) = await _post(down, s["raw"], s["headers"])
+    assert res.status_code == 503
+    # 장애 알림 뒤에 저장 실패 후속 메시지가 이어진다
+    assert len(slack.texts) == 2
+    assert "장애 알림" in slack.texts[0]
+    assert "원본 저장에 실패" in slack.texts[1]
+
+
+async def test_db_down_no_store_failure_when_alert_failed(slack_settings, slack):
+    slack.status = 500
+    s = load_sample("new")
+    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
+    (res,) = await _post(down, s["raw"], s["headers"])
+    assert res.status_code == 503
+    # 장애 알림이 나가지 않았으면 후속 메시지도 보내지 않는다
+    assert len(slack.texts) == 1
+
+
+async def test_slack_failure_or_delay_does_not_block_200(conn, slack_settings, slack):
+    slack.status = 500
+    slack.release = asyncio.Event()
+    s = load_sample("new")
+    app = create_app(slack_settings)
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as client:
+            started = time.monotonic()
+            res = await client.post("/webhooks/sentry", content=s["raw"], headers=s["headers"])
+            elapsed = time.monotonic() - started
+            # Slack이 아직 응답하지 않은 상태에서 이미 200을 받았다
+            assert res.status_code == 200
+            assert elapsed < 1.0
+            assert not slack.release.is_set()
+            assert len(app.state.slack_tasks) == 1
+            slack.release.set()
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    assert len(slack.texts) == 1
+
+
+async def test_no_slack_url_skips_slack(conn, settings, slack):
+    s = load_sample("new")
+    (res,) = await _post(settings, s["raw"], s["headers"])
+    assert res.status_code == 200
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    assert slack.texts == []
+
+
+async def test_bad_signature_401_skips_slack(conn, slack_settings, slack):
+    s = load_sample("new")
+    headers = {**s["headers"], SIGNATURE_HEADER: "0" * 64}
+    (res,) = await _post(slack_settings, s["raw"], headers)
+    assert res.status_code == 401
+    assert slack.texts == []
+
+
+def _log_lines(capsys) -> list[dict]:
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+
+
+async def test_endpoint_logs_events_without_secrets(conn, slack_settings, slack, capsys):
+    slack.status = 500
+    s = load_sample("new")
+    bad = {**s["headers"], SIGNATURE_HEADER: "0" * 64}
+    other = replace(slack_settings, sentry_allowed_projects=frozenset({"999"}))
+    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
+    await _post(slack_settings, s["raw"], bad)
+    await _post(other, s["raw"], s["headers"])
+    await _post(slack_settings, s["raw"], s["headers"])
+    await _post(down, s["raw"], s["headers"])
+
+    lines = _log_lines(capsys)
+    events = [line["event"] for line in lines]
+    for name in (SIGNATURE_FAILED, WEBHOOK_IGNORED, WEBHOOK_RECEIVED, STORE_FAILED, SLACK_FAILED):
+        assert name in events
+    event_id = json.loads(s["raw"])["data"]["event"]["event_id"]
+    received = next(line for line in lines if line["event"] == WEBHOOK_RECEIVED)
+    assert received["event_id"] == event_id and received["duplicate"] is False
+    # 백그라운드 Slack 태스크의 실패 로그에도 이벤트 식별자가 붙는다
+    assert any(line["event"] == SLACK_FAILED and line.get("event_id") == event_id for line in lines)
+
+    output = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
+    assert slack_settings.sentry_client_secret not in output
+    assert s["headers"][SIGNATURE_HEADER] not in output
+    assert SLACK_URL not in output
