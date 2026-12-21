@@ -19,6 +19,8 @@ WEBHOOK_IGNORED = "webhook_ignored"
 SIGNATURE_FAILED = "signature_failed"
 STORE_FAILED = "store_failed"
 SLACK_FAILED = "slack_failed"
+SLACK_SKIPPED = "slack_skipped"
+SLACK_TS_SAVE_FAILED = "slack_ts_save_failed"
 
 REDACTED = "[REDACTED]"
 
@@ -42,7 +44,7 @@ _FORBIDDEN_PARTS = ("signature", "secret", "password")
 _FORBIDDEN_SUFFIXES = ("_token", "authtoken")
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
-# httpx는 INFO에서 요청 URL 전체를 남긴다. Slack 웹훅 URL은 그 자체가 비밀값이라 WARNING 아래는 끈다
+# httpx는 INFO에서 요청마다 URL 전체를 남긴다. 외부 호출 URL이 로그에 쌓이지 않게 WARNING 아래는 끈다
 _QUIET_LOGGERS = ("httpx", "httpcore")
 
 

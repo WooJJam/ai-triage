@@ -310,8 +310,9 @@ FastAPI여야만 하는 이유는 없고, Python이면 된다. 그중 가장 단
   2. 허용한 프로젝트와 Issue Alert만 후보로 받는다
   3. **원본 커밋과 Slack 장애 알림을 동시에** 시작한다. 응답은 커밋만 기다린다
      - 커밋 성공: 2xx
-     - 커밋 실패: 503. Slack이 이미 나갔으면 "저장 실패" 후속 메시지를 보낸다
-     - Slack 실패: 응답과 분석에 영향 없음. 지표로 남긴다
+     - 커밋 실패: 503. Slack 부모 알림이 나갔으면 그 스레드에 "원본 저장 실패, 자동 분석 시작 안 함" 답글을 단다
+     - 커밋 성공: 부모 알림의 ts를 `raw_alert.slack_ts`에 저장하고 "원본 저장 완료" 답글을 단다
+     - Slack 실패: 응답과 분석에 영향 없음. 지표로 남긴다. 부모 알림이 실패하면 답글도 달지 않는다
   4. Sentry의 1초 응답 제한 안에서 끝낸다. 외부 API 조회는 하지 않는다
 
 | 입력 | 의미와 사용처 |
@@ -323,9 +324,15 @@ FastAPI여야만 하는 이유는 없고, Python이면 된다. 그중 가장 단
 | `data.event.breadcrumbs.values[]` | 오류 직전 앱 로그와 HTTP 기록. 3단계에서 선별한다 |
 | `data.event.release`, `environment` | 커밋 SHA와 실행 환경 |
 
-- 원본 저장: `raw_alert(id, source, source_project, event_id, trigger_kind, raw_body BYTEA, received_at, handed_off_at, next_attempt_at, last_error_code)`, 고유 제약 `(source, source_project, event_id, trigger_kind)`. 식별 정보가 없으면 자동 실행 대상에서 빼고 사유를 남긴다
+- 원본 저장: `raw_alert(id, source, source_project, event_id, trigger_kind, raw_body BYTEA, received_at, handed_off_at, next_attempt_at, last_error_code, slack_ts)`, 고유 제약 `(source, source_project, event_id, trigger_kind)`. 식별 정보가 없으면 자동 실행 대상에서 빼고 사유를 남긴다
 - 원본에는 개인정보가 있을 수 있다. 접근 권한과 보관 기간을 제한하고, 로그, Slack, 모델에 원본을 그대로 보내지 않는다
 - 로그: 수신, 서명 실패, 저장 실패, Slack 실패를 구조화 로그로 남기고 `docker compose logs`로 본다
+- Slack 진행 스레드
+  - 장애 1건은 Slack 메시지 하나(부모 알림)에서 추적한다. 진행 상황은 그 스레드 답글로 남기고, 답글을 달 때 부모의 "처리 상태" 칸을 고친다. 채널에는 장애마다 한 줄만 남아 여러 장애가 섞여도 읽기 쉽다
+  - 나중 단계(워커, LangGraph)는 `raw_alert.slack_ts`로 같은 스레드에 답글을 단다
+  - 답글 단위는 단계 묶음 4개(받기, 원인 확정, 수정, 반영)가 끝날 때와 실패, 사람에게 넘길 때뿐이다. 16단계마다 달면 소음이 되어 정작 실패와 넘김을 놓친다. 실패 답글에는 어느 단계에서 왜 실패했는지 넣는다
+  - 전송은 Incoming Webhook 대신 Bot Token(`chat.postMessage`, `chat.update`)을 쓴다. Incoming Webhook은 메시지 ts를 돌려주지 않아 스레드 답글, 부모 수정, 삭제를 못 하고, 채널도 URL마다 고정된다
+  - Slack에는 요약만 보낸다(프로젝트, 환경, 예외 이름, 길이를 자른 예외 메시지, 오류 위치, 이벤트, Sentry 링크). 앱이 보낸 값은 mrkdwn 제어 문자를 이스케이프한다
 
 #### 1단계 진행 기록 (2026-12-02)
 - **완료: Spring Boot → Sentry.** Sentry에 `ndgl` 프로젝트를 만들고 NDGL에 Spring Boot SDK를 추가했다. DSN은 `SENTRY_DSN` 환경 변수로 주입한다

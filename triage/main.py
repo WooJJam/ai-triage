@@ -22,7 +22,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
-            # 응답 뒤에 남은 Slack 전송을 끝내고 내린다. 전송마다 제한 시간이 있어 무한정 기다리지 않는다
+            # 응답 뒤에 남은 Slack 전송과 slack_ts 저장을 끝내고 DB를 닫는다. 전송마다 제한 시간이 있어 무한정 기다리지 않는다
             await asyncio.gather(*list(app.state.slack_tasks), return_exceptions=True)
             await db.close()
 

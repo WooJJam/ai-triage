@@ -15,6 +15,8 @@ from triage.config import Settings
 from triage.log import (
     SIGNATURE_FAILED,
     SLACK_FAILED,
+    SLACK_SKIPPED,
+    SLACK_TS_SAVE_FAILED,
     STORE_FAILED,
     WEBHOOK_IGNORED,
     WEBHOOK_RECEIVED,
@@ -39,7 +41,8 @@ async def conn():
         pytest.skip(f"postgres 연결 불가: {type(e).__name__}")
     await c.execute(f"DROP SCHEMA IF EXISTS {TEST_SCHEMA} CASCADE; CREATE SCHEMA {TEST_SCHEMA}")
     await c.execute(f"SET search_path TO {TEST_SCHEMA}")
-    await c.execute((ROOT / "db" / "init" / "001_raw_alert.sql").read_text())
+    for sql in sorted((ROOT / "db" / "init").glob("*.sql")):
+        await c.execute(sql.read_text())
     yield c
     await c.close()
 
@@ -146,53 +149,70 @@ async def test_signature_checked_with_raw_body(conn, settings):
     assert bytes(await conn.fetchval("SELECT raw_body FROM raw_alert")) == pretty
 
 
-SLACK_URL = "https://hooks.slack.test/services/T/B/X"
+SLACK_TOKEN = "xoxb-test-token-should-not-be-logged"
+SLACK_CHANNEL = "C0TEST"
+PARENT_TS = "1700000000.000100"
 
 
 class SlackRecorder:
-    """Slack 웹훅 대신 받는 MockTransport. 외부로 나가지 않는다."""
+    """Slack Web API 대신 받는 MockTransport. 외부로 나가지 않는다."""
 
     def __init__(self) -> None:
-        self.texts: list[str] = []
-        self.status = 200
+        self.calls: list[tuple[str, dict]] = []
+        self.parent_ok = True  # False면 부모 알림(chat.postMessage, thread_ts 없음)이 실패한다
         self.release: asyncio.Event | None = None  # 설정하면 풀릴 때까지 응답을 미룬다
 
     async def handler(self, request: httpx.Request) -> httpx.Response:
-        self.texts.append(json.loads(request.content)["text"])
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content)
+        self.calls.append((method, body))
         if self.release is not None:
             await self.release.wait()
-        return httpx.Response(self.status)
+        is_parent = method == "chat.postMessage" and "thread_ts" not in body
+        if is_parent and not self.parent_ok:
+            return httpx.Response(200, json={"ok": False, "error": "channel_not_found"})
+        return httpx.Response(200, json={"ok": True, "ts": PARENT_TS if is_parent else "1700000000.000200"})
+
+    def methods(self) -> list[str]:
+        return [m if "thread_ts" not in b else "reply" for m, b in self.calls]
 
 
 @pytest.fixture
 async def slack(monkeypatch):
-    """엔드포인트의 Slack 전송이 실제 triage.slack 코드를 타되 MockTransport로 가게 한다."""
+    """엔드포인트의 Slack 전송이 실제 SlackClient 코드를 타되 MockTransport로 가게 한다."""
     recorder = SlackRecorder()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder.handler)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(recorder.handler)) as http:
 
-        async def alert(summary, url):
-            return await slack_module.send_alert(summary, url, client=client)
+        def client(token, channel):
+            return slack_module.SlackClient(token, channel, http)
 
-        async def store_failure(summary, url):
-            return await slack_module.send_store_failure(summary, url, client=client)
-
-        monkeypatch.setattr(webhook_module, "send_alert", alert)
-        monkeypatch.setattr(webhook_module, "send_store_failure", store_failure)
+        monkeypatch.setattr(webhook_module, "SlackClient", client)
         yield recorder
 
 
 @pytest.fixture
 def slack_settings(settings) -> Settings:
-    return replace(settings, slack_webhook_url=SLACK_URL)
+    return replace(settings, slack_bot_token=SLACK_TOKEN, slack_channel_id=SLACK_CHANNEL)
 
 
-async def test_stored_sends_slack_alert(conn, slack_settings, slack):
+def _down(s: Settings) -> Settings:
+    return replace(s, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
+
+
+async def test_stored_posts_alert_reply_and_saves_ts(conn, slack_settings, slack):
     s = load_sample("new")
     (res,) = await _post(slack_settings, s["raw"], s["headers"])
     assert res.status_code == 200
-    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
-    assert len(slack.texts) == 1
-    assert "장애 알림 (신규)" in slack.texts[0]
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") == PARENT_TS
+    # 부모 알림, 저장 완료 답글, 부모 처리 상태 갱신 순
+    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    (_, parent), (_, reply), (_, update) = slack.calls
+    assert parent["channel"] == SLACK_CHANNEL
+    assert "신규" in parent["text"]
+    assert reply["thread_ts"] == PARENT_TS
+    assert "받기 진행 중" in reply["text"] and "원본 저장 완료" in reply["text"]
+    assert update["ts"] == PARENT_TS
+    assert "받기 진행 중: 원본 저장 완료" in json.dumps(update, ensure_ascii=False)
 
 
 async def test_resent_alert_skips_slack(conn, slack_settings, slack):
@@ -201,32 +221,56 @@ async def test_resent_alert_skips_slack(conn, slack_settings, slack):
     assert [r.status_code for r in responses] == [200, 200]
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
     # 재전송은 이전에 받은 알림이라 Slack을 다시 보내지 않는다
-    assert len(slack.texts) == 1
+    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
 
 
-async def test_db_down_503_sends_store_failure(slack_settings, slack):
+async def test_db_down_503_replies_store_failure(slack_settings, slack):
     s = load_sample("new")
-    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
-    (res,) = await _post(down, s["raw"], s["headers"])
+    (res,) = await _post(_down(slack_settings), s["raw"], s["headers"])
     assert res.status_code == 503
-    # 장애 알림 뒤에 저장 실패 후속 메시지가 이어진다
-    assert len(slack.texts) == 2
-    assert "장애 알림" in slack.texts[0]
-    assert "원본 저장에 실패" in slack.texts[1]
+    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    (_, _), (_, reply), (_, update) = slack.calls
+    assert reply["thread_ts"] == PARENT_TS
+    assert "받기 실패" in reply["text"] and "원본 저장 실패" in reply["text"]
+    assert "자동 분석 시작 안 함" in reply["text"]
+    assert "받기 실패: 원본 저장 실패" in json.dumps(update, ensure_ascii=False)
 
 
-async def test_db_down_no_store_failure_when_alert_failed(slack_settings, slack):
-    slack.status = 500
+async def test_parent_alert_failed_no_reply(conn, slack_settings, slack):
+    slack.parent_ok = False
     s = load_sample("new")
-    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
-    (res,) = await _post(down, s["raw"], s["headers"])
+    (res,) = await _post(slack_settings, s["raw"], s["headers"])
+    assert res.status_code == 200
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") is None
+    # 부모 ts가 없으니 답글과 상태 갱신을 하지 않는다
+    assert slack.methods() == ["chat.postMessage"]
+
+
+async def test_db_down_parent_alert_failed_no_reply(slack_settings, slack):
+    slack.parent_ok = False
+    s = load_sample("new")
+    (res,) = await _post(_down(slack_settings), s["raw"], s["headers"])
     assert res.status_code == 503
-    # 장애 알림이 나가지 않았으면 후속 메시지도 보내지 않는다
-    assert len(slack.texts) == 1
+    assert slack.methods() == ["chat.postMessage"]
+
+
+async def test_slack_ts_save_failure_keeps_200(conn, slack_settings, slack, monkeypatch, capsys):
+    async def fail(self, raw_alert_id, slack_ts):
+        raise webhook_module.DatabaseUnavailable("TimeoutError")
+
+    monkeypatch.setattr(webhook_module.Database, "set_slack_ts", fail)
+    s = load_sample("new")
+    (res,) = await _post(slack_settings, s["raw"], s["headers"])
+    assert res.status_code == 200
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") is None
+    # ts 저장에 실패해도 답글은 단다
+    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    assert any(line["event"] == SLACK_TS_SAVE_FAILED for line in _log_lines(capsys))
 
 
 async def test_slack_failure_or_delay_does_not_block_200(conn, slack_settings, slack):
-    slack.status = 500
+    slack.parent_ok = False
     slack.release = asyncio.Event()
     s = load_sample("new")
     app = create_app(slack_settings)
@@ -239,18 +283,24 @@ async def test_slack_failure_or_delay_does_not_block_200(conn, slack_settings, s
             assert res.status_code == 200
             assert elapsed < 1.0
             assert not slack.release.is_set()
-            assert len(app.state.slack_tasks) == 1
+            # 부모 알림과, 그 결과를 기다리는 후속 처리
+            assert len(app.state.slack_tasks) == 2
             slack.release.set()
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
-    assert len(slack.texts) == 1
+    assert slack.methods() == ["chat.postMessage"]
 
 
-async def test_no_slack_url_skips_slack(conn, settings, slack):
+@pytest.mark.parametrize(
+    ("token", "channel"), [("", ""), (SLACK_TOKEN, ""), ("", SLACK_CHANNEL)], ids=["both", "channel", "token"]
+)
+async def test_missing_slack_settings_skips_slack(conn, settings, slack, token, channel):
     s = load_sample("new")
-    (res,) = await _post(settings, s["raw"], s["headers"])
+    partial = replace(settings, slack_bot_token=token, slack_channel_id=channel)
+    (res,) = await _post(partial, s["raw"], s["headers"])
     assert res.status_code == 200
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
-    assert slack.texts == []
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") is None
+    assert slack.calls == []
 
 
 async def test_bad_signature_401_skips_slack(conn, slack_settings, slack):
@@ -258,7 +308,7 @@ async def test_bad_signature_401_skips_slack(conn, slack_settings, slack):
     headers = {**s["headers"], SIGNATURE_HEADER: "0" * 64}
     (res,) = await _post(slack_settings, s["raw"], headers)
     assert res.status_code == 401
-    assert slack.texts == []
+    assert slack.calls == []
 
 
 def _log_lines(capsys) -> list[dict]:
@@ -266,19 +316,18 @@ def _log_lines(capsys) -> list[dict]:
 
 
 async def test_endpoint_logs_events_without_secrets(conn, slack_settings, slack, capsys):
-    slack.status = 500
+    slack.parent_ok = False
     s = load_sample("new")
     bad = {**s["headers"], SIGNATURE_HEADER: "0" * 64}
     other = replace(slack_settings, sentry_allowed_projects=frozenset({"999"}))
-    down = replace(slack_settings, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
     await _post(slack_settings, s["raw"], bad)
     await _post(other, s["raw"], s["headers"])
     await _post(slack_settings, s["raw"], s["headers"])
-    await _post(down, s["raw"], s["headers"])
+    await _post(_down(slack_settings), s["raw"], s["headers"])
 
     lines = _log_lines(capsys)
     events = [line["event"] for line in lines]
-    for name in (SIGNATURE_FAILED, WEBHOOK_IGNORED, WEBHOOK_RECEIVED, STORE_FAILED, SLACK_FAILED):
+    for name in (SIGNATURE_FAILED, WEBHOOK_IGNORED, WEBHOOK_RECEIVED, STORE_FAILED, SLACK_FAILED, SLACK_SKIPPED):
         assert name in events
     event_id = json.loads(s["raw"])["data"]["event"]["event_id"]
     received = next(line for line in lines if line["event"] == WEBHOOK_RECEIVED)
@@ -289,4 +338,5 @@ async def test_endpoint_logs_events_without_secrets(conn, slack_settings, slack,
     output = "\n".join(json.dumps(line, ensure_ascii=False) for line in lines)
     assert slack_settings.sentry_client_secret not in output
     assert s["headers"][SIGNATURE_HEADER] not in output
-    assert SLACK_URL not in output
+    assert SLACK_TOKEN not in output
+    assert "slack.com" not in output
