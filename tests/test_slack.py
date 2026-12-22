@@ -71,6 +71,27 @@ def test_exception_value_truncated():
     assert s.exception_value.endswith("…")
 
 
+def _with_value(value: str):
+    body = json.loads(load_sample("new")["raw"])
+    body["data"]["event"]["exception"]["values"][-1]["value"] = value
+    return build_summary(json.dumps(body).encode(), RULES)
+
+
+def test_exception_value_masked_in_alert():
+    s = _with_value("user a@b.com 010-1234-5678 password=pw")
+    assert s.exception_value == "user <개인정보> <개인정보> password=<인증정보>"
+    for status in (INITIAL_STATUS, build_status(Stage.RECEIVE, Outcome.FAILED)):
+        text = json.dumps(build_alert_message(s, status), ensure_ascii=False)
+        assert "a@b.com" not in text and "010-1234-5678" not in text and "=pw" not in text
+
+
+def test_mask_before_truncate():
+    # 자른 뒤에 가리면 경계에 걸린 이메일 앞부분이 그대로 남는다
+    s = _with_value("x" * (EXCEPTION_VALUE_MAX - 5) + " hong@example.com")
+    assert "hong" not in s.exception_value
+    assert len(s.exception_value) <= EXCEPTION_VALUE_MAX
+
+
 def test_invalid_body():
     s = build_summary(b"not json", RULES)
     assert s.project is None and s.exception_type is None

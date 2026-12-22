@@ -4,7 +4,7 @@
 답글을 달 때마다 부모 메시지의 '처리 상태' 칸도 chat.update로 바꾼다.
 Bot Token(chat.postMessage, chat.update)을 쓴다. Incoming Webhook은 ts를 돌려주지 않아 스레드와 수정이 안 된다.
 
-원본 본문에서 요약만 뽑아 보낸다. 예외 메시지는 길이를 잘라 넣고, 제목, 브레드크럼, 요청 정보는 넣지 않는다.
+원본 본문에서 요약만 뽑아 보낸다. 예외 메시지는 민감정보를 가리고 길이를 잘라 넣고, 제목, 브레드크럼, 요청 정보는 넣지 않는다.
 메시지 모양은 build_* 순수 함수에만 있다. 전송은 실패해도 예외를 던지지 않는다.
 """
 
@@ -18,6 +18,7 @@ import httpx
 import structlog
 
 from triage.log import SLACK_FAILED, SLACK_SKIPPED
+from triage.mask import mask
 
 log = structlog.get_logger(__name__)
 
@@ -133,7 +134,9 @@ def build_summary(raw: bytes, rules: Mapping[str, str]) -> AlertSummary:
 
     exception = _get(event, "exception", "values", -1)
     exception_type = _str(_get(exception, "type"))
-    exception_value = _truncate(_str(_get(exception, "value")), EXCEPTION_VALUE_MAX)
+    # 가린 뒤에 자른다. 먼저 자르면 잘린 민감정보가 규칙에 걸리지 않을 수 있다
+    raw_value = _str(_get(exception, "value"))
+    exception_value = _truncate(mask(raw_value).text, EXCEPTION_VALUE_MAX) if raw_value else None
 
     error_location = None
     frames = _get(exception, "stacktrace", "frames")
