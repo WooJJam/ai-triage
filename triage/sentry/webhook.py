@@ -25,7 +25,7 @@ from triage.log import (
 )
 from triage.sentry.payload import parse
 from triage.sentry.signature import SIGNATURE_HEADER, verify
-from triage.slack import AlertSummary, Outcome, SlackClient, Stage, build_summary
+from triage.slack import AlertSummary, SlackClient, build_summary, store_failed_reply
 
 router = APIRouter()
 log = get_logger(__name__)
@@ -48,15 +48,14 @@ async def _report_store_result(
     raw_alert_id: int | None,
     store_error: str | None,
 ) -> None:
-    """부모 알림이 나간 뒤 커밋 결과를 스레드 답글로 남긴다. 저장했으면 부모 ts를 raw_alert에 둔다."""
+    """부모 알림이 나간 뒤 저장했으면 부모 ts를 raw_alert에 두고, 저장에 실패했으면 실패 답글을 단다."""
     parent_ts: str | None = await alert_task
     if parent_ts is None:
         log.info(SLACK_SKIPPED, reason="no_parent_ts")
         return
     if store_error is not None:
         # 행이 없으니 slack_ts는 저장하지 않는다
-        detail = f"원본 저장 실패({store_error}), 자동 분석 시작 안 함"
-        await slack.post_progress(parent_ts, summary, Stage.RECEIVE, Outcome.FAILED, detail)
+        await slack.post_progress(parent_ts, summary, store_failed_reply(store_error))
         return
     # raw_alert_id가 없으면 동시에 온 같은 알림이 먼저 저장한 경우다. 그 행의 slack_ts는 그 요청이 채운다
     if raw_alert_id is not None:
@@ -64,7 +63,7 @@ async def _report_store_result(
             await db.set_slack_ts(raw_alert_id, parent_ts)
         except DatabaseUnavailable as e:
             log.warning(SLACK_TS_SAVE_FAILED, error=str(e))
-    await slack.post_progress(parent_ts, summary, Stage.RECEIVE, Outcome.IN_PROGRESS, "원본 저장 완료")
+    # 저장 성공은 답글을 달지 않는다. [1/4] 받기 완료 답글은 받기 묶음(근거 수집까지)이 끝날 때 단다
 
 
 @router.post("/webhooks/sentry")

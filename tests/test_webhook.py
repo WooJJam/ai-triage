@@ -199,20 +199,16 @@ def _down(s: Settings) -> Settings:
     return replace(s, database_url=f"postgresql://triage:triage@127.0.0.1:{_closed_port()}/triage")
 
 
-async def test_stored_posts_alert_reply_and_saves_ts(conn, slack_settings, slack):
+async def test_stored_posts_alert_and_saves_ts(conn, slack_settings, slack):
     s = load_sample("new")
     (res,) = await _post(slack_settings, s["raw"], s["headers"])
     assert res.status_code == 200
     assert await conn.fetchval("SELECT slack_ts FROM raw_alert") == PARENT_TS
-    # 부모 알림, 저장 완료 답글, 부모 처리 상태 갱신 순
-    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
-    (_, parent), (_, reply), (_, update) = slack.calls
+    # 저장 성공은 답글을 달지 않는다. [1/4] 받기 완료는 받기 묶음이 끝날 때 단다
+    assert slack.methods() == ["chat.postMessage"]
+    ((_, parent),) = slack.calls
     assert parent["channel"] == SLACK_CHANNEL
-    assert "신규" in parent["text"]
-    assert reply["thread_ts"] == PARENT_TS
-    assert "받기 진행 중" in reply["text"] and "원본 저장 완료" in reply["text"]
-    assert update["ts"] == PARENT_TS
-    assert "받기 진행 중: 원본 저장 완료" in json.dumps(update, ensure_ascii=False)
+    assert "신규" in parent["text"] and "접수 중" in parent["text"]
 
 
 async def test_resent_alert_skips_slack(conn, slack_settings, slack):
@@ -221,7 +217,7 @@ async def test_resent_alert_skips_slack(conn, slack_settings, slack):
     assert [r.status_code for r in responses] == [200, 200]
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
     # 재전송은 이전에 받은 알림이라 Slack을 다시 보내지 않는다
-    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    assert slack.methods() == ["chat.postMessage"]
 
 
 async def test_db_down_503_replies_store_failure(slack_settings, slack):
@@ -231,9 +227,9 @@ async def test_db_down_503_replies_store_failure(slack_settings, slack):
     assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
     (_, _), (_, reply), (_, update) = slack.calls
     assert reply["thread_ts"] == PARENT_TS
-    assert "받기 실패" in reply["text"] and "원본 저장 실패" in reply["text"]
-    assert "자동 분석 시작 안 함" in reply["text"]
-    assert "받기 실패: 원본 저장 실패" in json.dumps(update, ensure_ascii=False)
+    assert reply["text"] == "[1/4] 받기 실패"
+    assert "자동 분석을 시작할 수 없습니다" in json.dumps(reply, ensure_ascii=False)
+    assert ":x: 받기 실패 (1/4)" in json.dumps(update, ensure_ascii=False)
 
 
 async def test_parent_alert_failed_no_reply(conn, slack_settings, slack):
@@ -264,8 +260,7 @@ async def test_slack_ts_save_failure_keeps_200(conn, slack_settings, slack, monk
     (res,) = await _post(slack_settings, s["raw"], s["headers"])
     assert res.status_code == 200
     assert await conn.fetchval("SELECT slack_ts FROM raw_alert") is None
-    # ts 저장에 실패해도 답글은 단다
-    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    assert slack.methods() == ["chat.postMessage"]
     assert any(line["event"] == SLACK_TS_SAVE_FAILED for line in _log_lines(capsys))
 
 
