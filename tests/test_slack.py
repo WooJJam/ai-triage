@@ -4,21 +4,20 @@ import httpx
 import pytest
 
 from tests.conftest import SAMPLE_NAMES, load_sample
-from triage.config import load_settings
-from triage.slack import (
-    EXCEPTION_VALUE_MAX,
+from triage.core.config import load_settings
+from triage.notify.slack.client import SlackClient
+from triage.notify.slack.message import (
     INITIAL_STATUS,
     Outcome,
     ProgressReply,
     ReplySection,
-    SlackClient,
     Stage,
     build_alert_message,
     build_progress_reply,
     build_status,
-    build_summary,
     store_failed_reply,
 )
+from triage.sentry.summary import EXCEPTION_VALUE_MAX, build_summary
 
 RULES = load_settings().sentry_rules
 TOKEN = "xoxb-test-token"

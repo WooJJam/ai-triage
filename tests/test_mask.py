@@ -2,7 +2,7 @@
 
 import pytest
 
-from triage.mask import CREDENTIAL, PII, mask
+from triage.core.mask import CREDENTIAL, PII, mask
 
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl"
 CARD = "4111 1111 1111 1111"  # 룬 검사 통과

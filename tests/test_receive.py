@@ -10,9 +10,8 @@ import httpx
 import pytest
 
 from tests.conftest import ROOT, SAMPLE_NAMES, load_sample
-from triage import slack as slack_module
-from triage.config import Settings
-from triage.log import (
+from triage.core.config import Settings
+from triage.core.log import (
     SIGNATURE_FAILED,
     SLACK_FAILED,
     SLACK_SKIPPED,
@@ -22,7 +21,8 @@ from triage.log import (
     WEBHOOK_RECEIVED,
 )
 from triage.main import create_app
-from triage.sentry import webhook as webhook_module
+from triage.notify.slack.client import SlackClient
+from triage.receive import service as service_module
 from triage.sentry.signature import SIGNATURE_HEADER, compute
 
 BASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://triage:triage@localhost:15432/triage")
@@ -184,9 +184,9 @@ async def slack(monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(recorder.handler)) as http:
 
         def client(token, channel):
-            return slack_module.SlackClient(token, channel, http)
+            return SlackClient(token, channel, http)
 
-        monkeypatch.setattr(webhook_module, "SlackClient", client)
+        monkeypatch.setattr(service_module, "SlackClient", client)
         yield recorder
 
 
@@ -252,10 +252,10 @@ async def test_db_down_parent_alert_failed_no_reply(slack_settings, slack):
 
 
 async def test_slack_ts_save_failure_keeps_200(conn, slack_settings, slack, monkeypatch, capsys):
-    async def fail(self, raw_alert_id, slack_ts):
-        raise webhook_module.DatabaseUnavailable("TimeoutError")
+    async def fail(db, raw_alert_id, slack_ts):
+        raise service_module.DatabaseUnavailable("TimeoutError")
 
-    monkeypatch.setattr(webhook_module.Database, "set_slack_ts", fail)
+    monkeypatch.setattr(service_module, "set_slack_ts", fail)
     s = load_sample("new")
     (res,) = await _post(slack_settings, s["raw"], s["headers"])
     assert res.status_code == 200
