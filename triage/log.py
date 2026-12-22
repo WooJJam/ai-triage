@@ -19,6 +19,8 @@ WEBHOOK_IGNORED = "webhook_ignored"
 SIGNATURE_FAILED = "signature_failed"
 STORE_FAILED = "store_failed"
 SLACK_FAILED = "slack_failed"
+SLACK_SKIPPED = "slack_skipped"
+SLACK_TS_SAVE_FAILED = "slack_ts_save_failed"
 
 REDACTED = "[REDACTED]"
 
@@ -42,6 +44,8 @@ _FORBIDDEN_PARTS = ("signature", "secret", "password")
 _FORBIDDEN_SUFFIXES = ("_token", "authtoken")
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# httpx는 INFO에서 요청마다 URL 전체를 남긴다. 외부 호출 URL이 로그에 쌓이지 않게 WARNING 아래는 끈다
+_QUIET_LOGGERS = ("httpx", "httpcore")
 
 
 def _is_forbidden(key: Any) -> bool:
@@ -119,6 +123,9 @@ def configure_logging(level: int | str = logging.INFO, stream: Any = None) -> No
         lg = logging.getLogger(name)
         lg.handlers = []
         lg.propagate = True
+
+    for name in _QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def get_logger(name: str | None = None) -> structlog.stdlib.BoundLogger:
