@@ -4,21 +4,20 @@ import httpx
 import pytest
 
 from tests.conftest import SAMPLE_NAMES, load_sample
-from triage.config import load_settings
-from triage.slack import (
-    EXCEPTION_VALUE_MAX,
+from triage.core.config import load_settings
+from triage.notify.slack.client import SlackClient
+from triage.notify.slack.message import (
     INITIAL_STATUS,
     Outcome,
     ProgressReply,
     ReplySection,
-    SlackClient,
     Stage,
     build_alert_message,
     build_progress_reply,
     build_status,
-    build_summary,
     store_failed_reply,
 )
+from triage.sentry.summary import EXCEPTION_VALUE_MAX, build_summary
 
 RULES = load_settings().sentry_rules
 TOKEN = "xoxb-test-token"
@@ -69,6 +68,27 @@ def test_exception_value_truncated():
     s = build_summary(json.dumps(body).encode(), RULES)
     assert len(s.exception_value) == EXCEPTION_VALUE_MAX
     assert s.exception_value.endswith("…")
+
+
+def _with_value(value: str):
+    body = json.loads(load_sample("new")["raw"])
+    body["data"]["event"]["exception"]["values"][-1]["value"] = value
+    return build_summary(json.dumps(body).encode(), RULES)
+
+
+def test_exception_value_masked_in_alert():
+    s = _with_value("user a@b.com 010-1234-5678 password=pw")
+    assert s.exception_value == "user <개인정보> <개인정보> password=<인증정보>"
+    for status in (INITIAL_STATUS, build_status(Stage.RECEIVE, Outcome.FAILED)):
+        text = json.dumps(build_alert_message(s, status), ensure_ascii=False)
+        assert "a@b.com" not in text and "010-1234-5678" not in text and "=pw" not in text
+
+
+def test_mask_before_truncate():
+    # 자른 뒤에 가리면 경계에 걸린 이메일 앞부분이 그대로 남는다
+    s = _with_value("x" * (EXCEPTION_VALUE_MAX - 5) + " hong@example.com")
+    assert "hong" not in s.exception_value
+    assert len(s.exception_value) <= EXCEPTION_VALUE_MAX
 
 
 def test_invalid_body():

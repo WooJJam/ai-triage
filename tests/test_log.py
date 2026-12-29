@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from triage import log
+from triage.core import log
 
 
 @pytest.fixture

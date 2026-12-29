@@ -3,10 +3,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from triage.config import Settings, load_settings
-from triage.db import Database
-from triage.log import configure_logging
-from triage.sentry.webhook import router as sentry_router
+from triage.core.config import Settings, load_settings
+from triage.core.log import configure_logging
+from triage.receive.router import router as receive_router
+from triage.storage.database import Database
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -29,7 +29,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="ai-triage", lifespan=lifespan)
     app.state.settings = settings
     app.state.slack_tasks = set()
-    app.include_router(sentry_router)
+    app.include_router(receive_router)
     return app
 
 
