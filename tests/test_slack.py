@@ -178,6 +178,21 @@ def test_store_failed_reply_shape():
     assert blocks[4]["text"]["text"].startswith("*실패 이유*\n• ")
 
 
+def test_store_failed_reply_outcome_unknown_wording():
+    known = build_progress_reply(store_failed_reply("ConnectionRefusedError"))
+    unknown = build_progress_reply(store_failed_reply("TimeoutError", outcome_unknown=True))
+    # 제목, 색, 블록 구성은 같고 문구만 다르다
+    assert unknown["text"] == known["text"] == "[1/4] 받기 실패"
+    assert unknown["attachments"][0]["color"] == known["attachments"][0]["color"]
+    assert [b["type"] for b in _blocks(unknown)] == [b["type"] for b in _blocks(known)]
+    known_text = json.dumps(known, ensure_ascii=False)
+    unknown_text = json.dumps(unknown, ensure_ascii=False)
+    assert "원본이 남지 않았습니다" in known_text and "확인하지 못했습니다" not in known_text
+    assert "원본이 남지 않았습니다" not in unknown_text
+    assert "알림 원본이 저장됐는지 확인하지 못했습니다." in unknown_text
+    assert "`TimeoutError`" in unknown_text
+
+
 def test_reply_action_required_note_and_button():
     reply = build_progress_reply(
         ProgressReply(

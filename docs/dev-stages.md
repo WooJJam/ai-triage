@@ -43,7 +43,7 @@
   - 단일 `docker compose up`: FastAPI, PostgreSQL, ngrok
   - `POST /webhooks/sentry`: 원시 본문 HMAC 검증(401), `raw_alert` 커밋 후 2xx, DB 실패 503
   - 고유 제약 `(source, source_project, event_id, trigger_kind)`로 재전송 중복 방지
-  - 원본 커밋과 Slack 장애 알림 병렬. 응답은 커밋만 기다림. Slack 후 커밋 실패면 503과 후속 Slack 메시지
+  - 원본 커밋 뒤 새로 저장됐을 때만 Slack 장애 알림. 응답은 커밋만 기다리고 Slack은 기다리지 않음. 커밋 실패면 503과 부모 알림, 저장 실패 답글
   - 로그는 `docker compose logs`로 확인
 - 하지 않는 것: 2단계(Redis, 중복 분석 제어, 예산), 워커, LangGraph
 - 준비물: `.env`의 `SENTRY_CLIENT_SECRET`, `samples/sentry-webhook/*.json`(서명, 파싱 테스트), Slack 웹훅 URL(사용자에게 받음)

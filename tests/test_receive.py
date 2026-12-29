@@ -24,6 +24,7 @@ from triage.main import create_app
 from triage.notify.slack.client import SlackClient
 from triage.receive import service as service_module
 from triage.sentry.signature import SIGNATURE_HEADER, compute
+from triage.storage.database import Database
 
 BASE_URL = os.environ.get("TEST_DATABASE_URL", "postgresql://triage:triage@localhost:15432/triage")
 # 실데이터(public.raw_alert)를 건드리지 않도록 테스트 전용 스키마를 쓴다.
@@ -216,8 +217,66 @@ async def test_resent_alert_skips_slack(conn, slack_settings, slack):
     responses = await _post(slack_settings, s["raw"], s["headers"], times=2)
     assert [r.status_code for r in responses] == [200, 200]
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
-    # 재전송은 이전에 받은 알림이라 Slack을 다시 보내지 않는다
+    # 재전송은 고유 제약에 걸려 새 행 id가 없으므로 Slack을 다시 보내지 않는다
     assert slack.methods() == ["chat.postMessage"]
+
+
+async def test_concurrent_duplicates_post_one_alert(conn, slack_settings, slack):
+    """같은 알림 10건이 동시에 와도 저장한 요청만 부모 알림을 보낸다."""
+    s = load_sample("new")
+    app = create_app(slack_settings)
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as client:
+            # 연결을 미리 만들어 10건이 저장 단계에서 겹치게 한다
+            await asyncio.gather(*(app.state.db.run(lambda c: c.fetchval("SELECT 1")) for _ in range(5)))
+            responses = await asyncio.gather(
+                *(client.post("/webhooks/sentry", content=s["raw"], headers=s["headers"]) for _ in range(10))
+            )
+    assert [r.status_code for r in responses] == [200] * 10
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") == PARENT_TS
+    assert slack.methods() == ["chat.postMessage"]
+
+
+async def test_missing_identity_saved_and_alerted_each_time(conn, slack_settings, slack):
+    """식별 정보가 NULL이면 고유 제약이 중복으로 보지 않아 올 때마다 저장하고 알린다."""
+    s = load_sample("new")
+    body = json.loads(s["raw"])
+    del body["data"]["event"]["event_id"]
+    raw = json.dumps(body, separators=(",", ":")).encode()
+    headers = {**s["headers"], SIGNATURE_HEADER: compute(slack_settings.sentry_client_secret, raw)}
+    responses = await _post(slack_settings, raw, headers, times=2)
+    assert [r.status_code for r in responses] == [200, 200]
+    assert await conn.fetchval("SELECT count(*) FROM raw_alert WHERE event_id IS NULL") == 2
+    assert await conn.fetchval("SELECT count(slack_ts) FROM raw_alert") == 2
+    assert slack.methods() == ["chat.postMessage", "chat.postMessage"]
+
+
+async def test_slow_db_one_query_before_response(conn, slack_settings, slack, monkeypatch):
+    """응답 전 DB 작업은 저장 하나다. 작업마다 0.6초가 걸려도 1초 안에 200을 돌려준다."""
+    original = Database.run
+    calls: list[float] = []
+
+    async def slow_run(self, work):
+        calls.append(time.monotonic())
+        await asyncio.sleep(0.6)
+        return await original(self, work)
+
+    monkeypatch.setattr(Database, "run", slow_run)
+    s = load_sample("new")
+    app = create_app(slack_settings)
+    async with app.router.lifespan_context(app):
+        async with await _client(app) as client:
+            started = time.monotonic()
+            res = await client.post("/webhooks/sentry", content=s["raw"], headers=s["headers"])
+            elapsed = time.monotonic() - started
+            responded_calls = len(calls)
+    assert res.status_code == 200
+    assert elapsed < 1.0
+    assert responded_calls == 1
+    # slack_ts 저장은 응답 뒤 백그라운드에서 한다
+    assert len(calls) == 2
+    assert await conn.fetchval("SELECT slack_ts FROM raw_alert") == PARENT_TS
 
 
 async def test_db_down_503_replies_store_failure(slack_settings, slack):
@@ -228,8 +287,44 @@ async def test_db_down_503_replies_store_failure(slack_settings, slack):
     (_, _), (_, reply), (_, update) = slack.calls
     assert reply["thread_ts"] == PARENT_TS
     assert reply["text"] == "[1/4] 받기 실패"
-    assert "자동 분석을 시작할 수 없습니다" in json.dumps(reply, ensure_ascii=False)
+    reply_text = json.dumps(reply, ensure_ascii=False)
+    assert "자동 분석을 시작할 수 없습니다" in reply_text
+    # 연결 거부는 쿼리를 보내기 전이라 원본이 없다고 단정한다
+    assert "`ConnectionRefusedError`" in reply_text
+    assert "원본이 남지 않았습니다" in reply_text
     assert ":x: 받기 실패 (1/4)" in json.dumps(update, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("error", "unknown"),
+    [
+        ("TimeoutError", True),
+        ("ConnectionDoesNotExistError", True),
+        ("ConnectionRefusedError", False),
+        ("pool_not_open", False),
+        ("UndefinedTableError", False),
+    ],
+)
+def test_outcome_unknown_only_when_commit_possible(error, unknown):
+    assert service_module.DatabaseUnavailable(error).outcome_unknown is unknown
+
+
+@pytest.mark.parametrize("error", ["TimeoutError", "ConnectionDoesNotExistError"])
+async def test_store_outcome_unknown_reply_does_not_claim_missing(conn, slack_settings, slack, monkeypatch, error):
+    """제한 시간 초과나 작업 중 연결 끊김은 커밋했을 수 있어 저장 여부를 확인하지 못했다고 알린다."""
+
+    async def fail(*args, **kwargs):
+        raise service_module.DatabaseUnavailable(error)
+
+    monkeypatch.setattr(service_module, "insert_raw_alert", fail)
+    s = load_sample("new")
+    (res,) = await _post(slack_settings, s["raw"], s["headers"])
+    assert res.status_code == 503
+    assert slack.methods() == ["chat.postMessage", "reply", "chat.update"]
+    reply_text = json.dumps(slack.calls[1][1], ensure_ascii=False)
+    assert f"`{error}`" in reply_text
+    assert "저장됐는지 확인하지 못했습니다" in reply_text
+    assert "원본이 남지 않았습니다" not in reply_text
 
 
 async def test_parent_alert_failed_no_reply(conn, slack_settings, slack):
@@ -278,9 +373,10 @@ async def test_slack_failure_or_delay_does_not_block_200(conn, slack_settings, s
             assert res.status_code == 200
             assert elapsed < 1.0
             assert not slack.release.is_set()
-            # 부모 알림과, 그 결과를 기다리는 후속 처리
-            assert len(app.state.slack_tasks) == 2
+            # 부모 알림과 그 뒤 처리를 하는 태스크 하나가 아직 도는 중이다
+            pending = len(app.state.slack_tasks)
             slack.release.set()
+            assert pending == 1
     assert await conn.fetchval("SELECT count(*) FROM raw_alert") == 1
     assert slack.methods() == ["chat.postMessage"]
 

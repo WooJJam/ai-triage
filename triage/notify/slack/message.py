@@ -191,18 +191,24 @@ def build_progress_reply(reply: ProgressReply) -> dict[str, Any]:
     return {"text": title, "attachments": [{"color": _OUTCOME_COLOR[reply.outcome], "blocks": blocks}]}
 
 
-def store_failed_reply(error: str) -> ProgressReply:
-    """1단계에서 원본 저장에 실패했을 때의 답글."""
+def store_failed_reply(error: str, *, outcome_unknown: bool = False) -> ProgressReply:
+    """1단계에서 원본 저장에 실패했을 때의 답글.
+
+    outcome_unknown이면 DB가 커밋했을 수 있는 오류(제한 시간 초과, 작업 중 연결 끊김)라 원본이 없다고 단정하지 않는다.
+    """
+    if outcome_unknown:
+        summary = "알림 원본이 저장됐는지 확인하지 못했습니다."
+        reason = "• DB 응답을 받지 못해 원본이 저장됐는지 확인하지 못했습니다. 저장되지 않았다면 자동 분석을 시작할 수 없습니다"
+    else:
+        summary = "알림 원본을 저장하지 못했습니다."
+        reason = "• DB에 저장하지 못해 원본이 남지 않았습니다. 원본이 없으면 자동 분석을 시작할 수 없습니다"
     return ProgressReply(
         stage=Stage.RECEIVE,
         outcome=Outcome.FAILED,
-        summary="알림 원본을 저장하지 못했습니다.",
+        summary=summary,
         sections=(
             ReplySection("시도한 것", (f"1. 알림 원본을 DB에 저장 → 실패 ({code(error)})",)),
-            ReplySection(
-                "실패 이유",
-                ("• DB에 저장하지 못해 원본이 남지 않았습니다. 원본이 없으면 자동 분석을 시작할 수 없습니다",),
-            ),
+            ReplySection("실패 이유", (reason,)),
         ),
     )
 
