@@ -16,7 +16,9 @@ class Settings:
     # 알림 규칙 이름 → trigger_kind
     sentry_rules: dict[str, str] = field(default_factory=dict)
     database_url: str = ""
-    slack_webhook_url: str = ""
+    # 둘 중 하나라도 비면 Slack을 보내지 않는다
+    slack_bot_token: str = ""
+    slack_channel_id: str = ""
 
 
 def load_settings() -> Settings:
@@ -29,5 +31,6 @@ def load_settings() -> Settings:
             env.get("SENTRY_RULE_REGRESSION", "ai-triage-regression"): "regression",
         },
         database_url=env.get("DATABASE_URL", ""),
-        slack_webhook_url=env.get("SLACK_WEBHOOK_URL", ""),
+        slack_bot_token=env.get("SLACK_BOT_TOKEN", ""),
+        slack_channel_id=env.get("SLACK_CHANNEL_ID", ""),
     )
