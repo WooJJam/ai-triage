@@ -18,9 +18,18 @@ TOTAL_TIMEOUT = 0.7
 
 T = TypeVar("T")
 
+# 쿼리를 보낸 뒤에도 날 수 있어 DB가 커밋했는지 알 수 없는 오류.
+# 제한 시간 초과와 작업 중 연결 끊김이다. 둘 다 행이 저장된 채로 나는 것을 확인했다
+OUTCOME_UNKNOWN_ERRORS = frozenset({"TimeoutError", "ConnectionDoesNotExistError"})
+
 
 class DatabaseUnavailable(Exception):
-    """연결 실패, 제한 시간 초과, 쿼리 오류."""
+    """연결 실패, 제한 시간 초과, 쿼리 오류. 메시지는 원래 예외의 이름이다."""
+
+    @property
+    def outcome_unknown(self) -> bool:
+        """작업이 DB에 반영됐는지 알 수 없으면 True. 그 밖의 오류는 반영되지 않았다."""
+        return str(self) in OUTCOME_UNKNOWN_ERRORS
 
 
 class Database:

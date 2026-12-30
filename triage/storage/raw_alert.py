@@ -15,28 +15,6 @@ RETURNING id
 SET_SLACK_TS = "UPDATE raw_alert SET slack_ts = $2 WHERE id = $1"
 
 
-# 이전에 받은 알림인지 확인한다. 식별 정보가 NULL이면 고유 제약처럼 중복으로 보지 않는다
-RAW_ALERT_EXISTS = """
-SELECT EXISTS (
-    SELECT 1 FROM raw_alert
-    WHERE source = $1 AND source_project = $2 AND event_id = $3 AND trigger_kind = $4
-)
-"""
-
-
-async def alert_exists(
-    db: Database,
-    source: str,
-    source_project: str | None,
-    event_id: str | None,
-    trigger_kind: str | None,
-) -> bool:
-    """같은 (source, source_project, event_id, trigger_kind)가 이미 저장돼 있으면 True."""
-    return await db.run(
-        lambda conn: conn.fetchval(RAW_ALERT_EXISTS, source, source_project, event_id, trigger_kind)
-    )
-
-
 async def insert_raw_alert(
     db: Database,
     source: str,
@@ -46,7 +24,11 @@ async def insert_raw_alert(
     raw_body: bytes,
     error_code: str | None,
 ) -> int | None:
-    """raw_alert에 저장한다. 새로 저장했으면 행 id, 중복이면 None."""
+    """raw_alert에 저장한다. 새로 저장했으면 행 id, 중복이면 None.
+
+    중복은 고유 제약으로만 판정한다. 같은 알림이 동시에 와도 새 행 id는 한 요청만 받는다.
+    식별 정보가 NULL이면 고유 제약이 중복으로 보지 않아 올 때마다 새 행이다.
+    """
     return await db.run(
         lambda conn: conn.fetchval(
             INSERT_RAW_ALERT, source, source_project, event_id, trigger_kind, raw_body, error_code
